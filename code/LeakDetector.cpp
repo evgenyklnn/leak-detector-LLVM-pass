@@ -1,18 +1,17 @@
 #include "llvm/Passes/PassPlugin.h"
 #include "llvm/Passes/PassBuilder.h"
 #include "llvm/IR/Instruction.h"
-#include <llvm-18/llvm/IR/BasicBlock.h>
+#include <llvm/IR/BasicBlock.h>
 #include <set>
-#include <vector>
 
 using namespace llvm;
 
 std::set<StringRef> alloc_funcs {"malloc", "calloc", "realloc", "_Znwm", "_Znam"};
 std::set<StringRef> free_funcs {"free", "_ZdlPv", "_ZdaPv"};
+std::set<CallInst*> free_calls;
 
 namespace {
     struct LeakDetector : public PassInfoMixin<LeakDetector> {
-        std::vector<CallInst> free_calls;
 
         bool isAllocFunc(Function* F) const {
             StringRef name = F->getName();
@@ -61,10 +60,10 @@ namespace {
             return false;
         }
 
-        void findFree(Value* val, DenseSet<Value*>& visited) const {
-            /* errs() << "Tracing ";
+        void findAllFree(Value* val, DenseSet<Value*>& visited) const {
+            errs() << "Tracing ";
             val->print(errs());
-            errs() << "\n"; */
+            errs() << "\n";
             if (!val || visited.count(val)) {
                 return;
             }
@@ -78,6 +77,7 @@ namespace {
                                 errs() << "Found free: ";
                                 CI->print(errs());
                                 errs() << " in " << CI->getFunction()->getName() << "\n";
+                                free_calls.insert(CI);
                                 // return;
                             }
                         }
@@ -85,7 +85,7 @@ namespace {
                             for (auto& arg : CI->args()) {
                                 if (arg->getType()->isPointerTy() && arg == val) {
                                     unsigned idx = arg.getOperandNo();
-                                    findFree(callee->getArg(idx), visited);
+                                    findAllFree(callee->getArg(idx), visited);
                                     // if (foundFree) return;
                                 }
                             }
@@ -96,18 +96,18 @@ namespace {
                         isa<GetElementPtrInst>(user) ||
                         isa<PHINode>(user) ||
                         isa<SelectInst>(user)) {
-                    findFree(cast<Value>(user), visited);
+                    findAllFree(cast<Value>(user), visited);
                     // if (foundFree) return;
                 }
                 else if (auto* LI = dyn_cast<LoadInst>(user)) {
                     if (LI->getPointerOperand() == val) {
-                        findFree(user, visited);
+                        findAllFree(user, visited);
                         // if (foundFree) return;
                     }
                 }
                 else if (auto* SI = dyn_cast<StoreInst>(user)) {
                     if (SI->getValueOperand() == val) {
-                        findFree(SI->getPointerOperand(), visited);
+                        findAllFree(SI->getPointerOperand(), visited);
                         // if (foundFree) return;
                     }
                 }
@@ -126,7 +126,7 @@ namespace {
                                 DenseSet<Value*> visited;
                                 
                                 free_calls.clear();
-                                findFree(CI, visited);
+                                findAllFree(CI, visited);
 
                                 if (free_calls.empty() && !allocatedPtrReturned(CI)) {
                                     errs() << "Potential leak: " << I << "\n";

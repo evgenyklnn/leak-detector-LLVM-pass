@@ -1,18 +1,39 @@
-#include <stdlib.h>
+/*
+ *  Based on CVE-2023-28096
+ */
 
-int* int_mal() {
-    int* ptr = (int*)malloc(sizeof(int));
-    *ptr = 0;
-    return ptr;
-}
+ #include <malloc.h>
+ #include <stdio.h>
 
-void int_fr(int* ptr) {
-    free(ptr);
-}
+ 
+typedef struct cJSON {
+    struct cJSON *child;
+} cJSON;
+    
+cJSON *p;
 
-int main() {
-    int* a = int_mal();
-    *a = 100;
-    int_fr(a);
-    return 0;
-}
+ void parse_object(cJSON **item, char value) {
+   cJSON *child = NULL;
+   if (value != '{') {
+     goto fail;
+   }
+ 
+   child = malloc(sizeof(cJSON));
+   (*item)->child = child;
+   if (!(*item)->child) {
+     goto fail;
+   }
+ fail:
+   if ((*item)->child != NULL) {
+     free(child);
+     child = NULL;
+   }
+ }
+ 
+ int main() {
+   p = (cJSON*)malloc(sizeof(cJSON)); // Memory allocation
+   p->child = NULL;
+   char value = '1';
+   parse_object(&p, value);
+ } // Allocated memory for 'p' is not freed
+ 
