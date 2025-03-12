@@ -1,4 +1,3 @@
-# This CMakeLists file is for clangd hinting. To build and run use Makefile
 cmake_minimum_required(VERSION 3.13)
 project(LeakDetector)
 
@@ -14,4 +13,5 @@ add_library(LeakDetector MODULE
 
 target_link_libraries(LeakDetector PRIVATE
     LLVMCore
+    LLVMAnalysis
 )

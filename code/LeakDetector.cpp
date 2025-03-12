@@ -1,120 +1,156 @@
 #include "llvm/Passes/PassPlugin.h"
 #include "llvm/Passes/PassBuilder.h"
-#include "llvm/IR/Value.h"
-#include "llvm/IR/Instructions.h"
-#include "llvm/Analysis/AliasAnalysis.h"
-#include <map>
+#include "llvm/IR/Instruction.h"
+#include <llvm-18/llvm/IR/BasicBlock.h>
 #include <set>
-#include <queue>
+#include <vector>
 
 using namespace llvm;
 
-struct LeakDetectorPass : PassInfoMixin<LeakDetectorPass> {
-    std::map<Value*, Value*> alloc_map;  // Track original allocations
-    std::map<BasicBlock*, std::set<Value*>> allocs;
-    std::map<BasicBlock*, std::set<Value*>> frees;
+std::set<StringRef> alloc_funcs {"malloc", "calloc", "realloc", "_Znwm", "_Znam"};
+std::set<StringRef> free_funcs {"free", "_ZdlPv", "_ZdaPv"};
 
-    void trackMemoryOperations(Function &F, AAResults &alias_analysis) {
-        errs() << "\n==== Analyzing Function: " << F.getName() << " ====\n";
+namespace {
+    struct LeakDetector : public PassInfoMixin<LeakDetector> {
+        std::vector<CallInst> free_calls;
 
-        for (auto &basic_block : F) {
-            for (auto &instr : basic_block) {
-                if (auto *call = dyn_cast<CallBase>(&instr)) {
-                    Function *called_func = call->getCalledFunction();
-                    if (!called_func) continue;
-
-                    // Track malloc-like allocations
-                    if (called_func->getName().contains("malloc")) {
-                        errs() << "[ALLOC] " << *call << "\n";
-                        alloc_map[call] = call;
-                        allocs[&basic_block].insert(call);
-                    }
-
-                    // Process free operations
-                    if (called_func->getName().contains("free")) {
-                        Value *freed_ptr = call->getArgOperand(0);
-                        for (auto &[allocated_ptr, orig_alloc] : alloc_map) {
-                            if (alias_analysis.alias(allocated_ptr, freed_ptr) != llvm::AliasResult::NoAlias) {
-                                errs() << "[FREE] " << *call << "\n";
-                                frees[&basic_block].insert(orig_alloc);
+        bool isAllocFunc(Function* F) const {
+            StringRef name = F->getName();
+            if (alloc_funcs.count(name) == 1) {
+                return true;
+            }
+            else if (F->getReturnType()->isPointerTy()) {
+                for (BasicBlock& BB : *F) {
+                    for (Instruction& I : BB) {
+                        if (auto* CI = dyn_cast<CallInst>(&I)) {
+                            if (isAllocFunc(CI->getCalledFunction()) && allocatedPtrReturned(CI)) {
+                                errs() << "---------------------------------------------------------------------------------\n";
+                                errs() << F->getName() << " is a custom allocation function\n";
+                                alloc_funcs.insert(CI->getFunction()->getName());
+                                return true;
                             }
                         }
                     }
                 }
             }
-        }
-    }
-
-    PreservedAnalyses run(Function &func, FunctionAnalysisManager &FAM) {
-        AAResults &alias_analysis = FAM.getResult<AAManager>(func);
-        alloc_map.clear();
-        allocs.clear();
-        frees.clear();
-
-        trackMemoryOperations(func, alias_analysis);
-        
-        // Dataflow analysis with SSA awareness
-        std::queue<BasicBlock*> worklist;
-        std::map<BasicBlock*, std::set<Value*>> bb_out;
-
-        for (auto &basic_block : func) {
-            worklist.push(&basic_block);
-            bb_out[&basic_block] = {};
+            return false;
         }
 
-        bool changed;
-        do {
-            changed = false;
-            for (auto &basic_block : func) {
-                std::set<Value*> in_set;
-                for (auto *pred : predecessors(&basic_block)) {
-                    in_set.insert(bb_out[pred].begin(), bb_out[pred].end());
-                }
+        bool isFreeFunction(const Function* func) const {
+            if (!func) return false;
+            StringRef name = func->getName();
+            return free_funcs.count(name) == 1;
+        }
 
-                std::set<Value*> out_set = in_set;
-                out_set.insert(allocs[&basic_block].begin(), allocs[&basic_block].end());
-                for (auto *freed : frees[&basic_block]) {
-                    out_set.erase(freed);
+        bool allocatedPtrReturned(Value* val) const {
+            for (User* user : val->users()) {
+                if (auto* RI = dyn_cast<ReturnInst>(user)) {
+                    return true;
                 }
-
-                if (bb_out[&basic_block] != out_set) {
-                    bb_out[&basic_block] = out_set;
-                    changed = true;
+                else if (auto* LI = dyn_cast<LoadInst>(user)) {
+                    if (LI->getPointerOperand() == val) {
+                        return allocatedPtrReturned(user);
+                    }
+                }
+                else if (auto* SI = dyn_cast<StoreInst>(user)) {
+                    if (SI->getValueOperand() == val) {
+                        return allocatedPtrReturned(SI->getPointerOperand());
+                    }
                 }
             }
-        } while (changed);
+            return false;
+        }
 
-        // Check exit blocks
-        bool found_leaks = false;
-        for (auto &basic_block : func) {
-            if (isa<ReturnInst>(basic_block.getTerminator())) {
-                for (auto *ptr : bb_out[&basic_block]) {
-                    if (alloc_map.count(ptr)) {
-                        errs() << "Potential leak: " << *ptr << "\n";
-                        found_leaks = true;
+        void findFree(Value* val, DenseSet<Value*>& visited) const {
+            /* errs() << "Tracing ";
+            val->print(errs());
+            errs() << "\n"; */
+            if (!val || visited.count(val)) {
+                return;
+            }
+            visited.insert(val);
+
+            for (User* user : val->users()) {
+                if (auto* CI = dyn_cast<CallInst>(user)) {
+                    if (Function* callee = CI->getCalledFunction()) {
+                        if (isFreeFunction(callee)) {
+                            if (CI->getArgOperand(0) == val) {
+                                errs() << "Found free: ";
+                                CI->print(errs());
+                                errs() << " in " << CI->getFunction()->getName() << "\n";
+                                // return;
+                            }
+                        }
+                        else if (!callee->isDeclaration()) {
+                            for (auto& arg : CI->args()) {
+                                if (arg->getType()->isPointerTy() && arg == val) {
+                                    unsigned idx = arg.getOperandNo();
+                                    findFree(callee->getArg(idx), visited);
+                                    // if (foundFree) return;
+                                }
+                            }
+                        }
+                    }
+                }
+                else if (isa<BitCastInst>(user) || 
+                        isa<GetElementPtrInst>(user) ||
+                        isa<PHINode>(user) ||
+                        isa<SelectInst>(user)) {
+                    findFree(cast<Value>(user), visited);
+                    // if (foundFree) return;
+                }
+                else if (auto* LI = dyn_cast<LoadInst>(user)) {
+                    if (LI->getPointerOperand() == val) {
+                        findFree(user, visited);
+                        // if (foundFree) return;
+                    }
+                }
+                else if (auto* SI = dyn_cast<StoreInst>(user)) {
+                    if (SI->getValueOperand() == val) {
+                        findFree(SI->getPointerOperand(), visited);
+                        // if (foundFree) return;
                     }
                 }
             }
         }
 
-        if (!found_leaks) {
-            errs() << "No leaks found in " << func.getName() << "\n";
-        }
+        PreservedAnalyses run(Module& M, ModuleAnalysisManager& AM) {
+            for (Function& F : M) {
+                for (BasicBlock& BB : F) {
+                    for (Instruction& I : BB) {
+                        if (auto* CI = dyn_cast<CallInst>(&I)) {
+                            if (isAllocFunc(CI->getCalledFunction())) {
+                                errs() << "---------------------------------------------------------------------------------\n";
+                                errs() << "Function: " << F.getName() << "\nFound allocation: " << I << "\n";
 
-        return PreservedAnalyses::all();
-    }
-};
+                                DenseSet<Value*> visited;
+                                
+                                free_calls.clear();
+                                findFree(CI, visited);
+
+                                if (free_calls.empty() && !allocatedPtrReturned(CI)) {
+                                    errs() << "Potential leak: " << I << "\n";
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return PreservedAnalyses::all();
+        }
+    };
+}
 
 extern "C" LLVM_ATTRIBUTE_WEAK PassPluginLibraryInfo llvmGetPassPluginInfo() {
     return {
         LLVM_PLUGIN_API_VERSION,
         "LeakDetector",
-        "v0.3",
-        [](PassBuilder &PB) {
+        "v2.2",
+        [](PassBuilder& PB) {
             PB.registerPipelineParsingCallback(
-                [](StringRef Name, FunctionPassManager &FPM, auto...) {
+                [](StringRef Name, ModulePassManager& MPM, auto...) {
                     if (Name == "leak-detect") {
-                        FPM.addPass(LeakDetectorPass());
+                        MPM.addPass(LeakDetector());
                         return true;
                     }
                     return false;
