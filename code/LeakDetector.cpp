@@ -1,13 +1,27 @@
+#include <cstdlib>
+#include <llvm-18/llvm/ADT/SmallVector.h>
+#include <llvm-18/llvm/Support/Casting.h>
 #include <llvm/Passes/PassPlugin.h>
 #include <llvm/Passes/PassBuilder.h>
+#include <llvm/ADT/DenseMap.h>
+#include <llvm/ADT/DenseSet.h>
+#include <llvm/IR/PassManager.h>
+#include <llvm/IR/BasicBlock.h>
+#include <llvm/IR/Instructions.h>
+#include <llvm/IR/Module.h>
+#include <llvm/IR/Constants.h>
+#include <llvm/IR/Function.h>
+#include <llvm/Analysis/CFG.h>
 
 using namespace llvm;
 
 DenseSet<StringRef> alloc_funcs {"malloc", "calloc", "realloc", "_Znwm", "_Znam"};
 DenseSet<StringRef> free_funcs {"free", "_ZdlPv", "_ZdaPv"};
-DenseSet<CallInst*> free_calls;
-DenseSet<CallInst*> parent_frees;
-DenseSet<Value*> visited;
+
+DenseMap<Function*, DenseSet<BasicBlock*>> free_blocks;
+DenseMap<Function*, DenseSet<BasicBlock*>> parent_free_blocks;
+DenseMap<Function*, DenseSet<CallInst*>> calls;
+DenseSet<Value*> visited_uses;
 SmallVector<unsigned> traced_children;
 
 namespace {
@@ -60,10 +74,10 @@ namespace {
         }
 
         void findAllFrees(Value* val, unsigned vec_ind) const {
-            if (!val || visited.count(val)) {
+            if (!val || visited_uses.count(val)) {
                 return;
             }
-            visited.insert(val);
+            visited_uses.insert(val);
 
             /* errs() << "Tracing ";
             val->print(errs());
@@ -76,7 +90,7 @@ namespace {
                 unsigned op_ind = GI->getSourceElementType()->isPointerTy() ? 1 : 2;
                 if (ConstantInt *first_index = dyn_cast<ConstantInt>(GI->getOperand(op_ind))) {
                     if (auto *LI = dyn_cast<LoadInst>(GI->getPointerOperand())) {
-                        if (visited.count(LI->getPointerOperand()) == 0) {
+                        if (visited_uses.count(LI->getPointerOperand()) == 0) {
                             /* errs() << "Traced value is a struct's field. Tracing parent: ";
                             LI->print(errs());
                             errs() << " ; index: " << first_index->getZExtValue() << "\n"; */
@@ -85,7 +99,7 @@ namespace {
                         }
                     }
                     else {
-                        if (visited.count(GI->getPointerOperand()) == 0) {
+                        if (visited_uses.count(GI->getPointerOperand()) == 0) {
                             /* errs() << "Traced value is a struct's field. Tracing parent: ";
                             GI->print(errs());
                             errs() << "\n"; */
@@ -101,14 +115,18 @@ namespace {
                     if (Function* called_func = CI->getCalledFunction()) {
                         if (isFreeFunction(called_func)) {
                             if (CI->getArgOperand(0) == val) {
+                                BasicBlock* BB = CI->getParent();
+                                Function* F = CI->getFunction();
+
                                 errs() << "Found free: ";
                                 CI->print(errs());
-                                errs() << " in " << CI->getFunction()->getName() << "\n";
+                                errs() << " in " << F->getName() << "\n";
+
                                 if (vec_ind == 0 || vec_ind > traced_children.size()) {
-                                    free_calls.insert(CI);
+                                    free_blocks[F].insert(BB);
                                 }
                                 else {
-                                    parent_frees.insert(CI);
+                                    parent_free_blocks[F].insert(BB);
                                     errs() << "  (Lost access to child!)\n";
                                 }
                             }
@@ -116,6 +134,7 @@ namespace {
                         else if (!called_func->isDeclaration()) {
                             for (auto& arg : CI->args()) {
                                 if (arg->getType()->isPointerTy() && arg == val) {
+                                    calls[CI->getFunction()].insert(CI);
                                     unsigned index = arg.getOperandNo();
                                     findAllFrees(called_func->getArg(index), vec_ind);
                                 }
@@ -145,6 +164,13 @@ namespace {
                     if (SI->getValueOperand() == val) {
                         findAllFrees(SI->getPointerOperand(), vec_ind);
                     }
+                    else if (SI->getPointerOperand() == val) {
+                        if (auto* AI = dyn_cast<AllocaInst>(val)) {
+                            errs() << "Access lost (override): "; // TODO: Handle lost access
+                            SI->print(errs());
+                            errs() << "\n";
+                        }
+                    }
                 }
                 /* else if (isa<BitCastInst>(user) || 
                         isa<PHINode>(user) ||
@@ -154,8 +180,54 @@ namespace {
             }
         }
 
+        bool guaranteesFree(Function& F, BasicBlock* start) {
+            errs() << "Checking if " << F.getName() << " guarantees free...\n";
+            for (auto call = calls[&F].begin(); call != calls[&F].end(); ++call) {
+                Function* called_func = (*call)->getCalledFunction();
+                if (guaranteesFree(*(called_func), &called_func->front())) {
+                    free_blocks[&F].insert((*call)->getParent());
+                }
+            }
+
+            DenseSet<BasicBlock*> exit_blocks;
+            for (BasicBlock &BB : F) {
+                if (isa<ReturnInst>(BB.getTerminator()) || BB.getTerminator()->getNumSuccessors() == 0) {
+                    exit_blocks.insert(&BB);
+                }
+            }
+
+            DenseSet<BasicBlock*> Visited;
+            SmallVector<BasicBlock*> worklist;
+            
+            worklist.push_back(start);
+            
+            if (free_blocks[&F].count(start) == 0) {
+                while (!worklist.empty()) {
+                    BasicBlock *BB = worklist.pop_back_val();
+                    
+                    if (free_blocks[&F].count(BB) || !Visited.insert(BB).second) {
+                        continue;
+                    }
+                    errs() << "  " << F.getName() << ": " << BB->getName() << "\n";
+                    if (exit_blocks.count(BB)) {
+                        errs() << "(exit)" << "\n";
+                        return false;
+                    }
+                    
+                    for (BasicBlock *Succ : successors(BB)) {
+                        worklist.push_back(Succ);
+                    }
+                }
+            }
+            return true;
+        }
+
         PreservedAnalyses run(Module& M, ModuleAnalysisManager& AM) {
+            unsigned leak_count = 0;
             for (Function& F : M) {
+                if (isAllocFunc(&F)) {
+                    continue;
+                }
                 for (BasicBlock& BB : F) {
                     for (Instruction& I : BB) {
                         if (auto* CI = dyn_cast<CallInst>(&I)) {
@@ -164,19 +236,38 @@ namespace {
                                 errs() << "Found allocation: " << I;
                                 errs() << " in " << CI->getFunction()->getName() << "\n";
 
-                                visited.clear();
-                                free_calls.clear();
-                                parent_frees.clear();
+                                free_blocks.clear();
+                                parent_free_blocks.clear();
+                                calls.clear();
+                                visited_uses.clear();
                                 traced_children.clear();
                                 findAllFrees(CI, 0);
 
-                                if (free_calls.empty() && !allocatedPtrReturned(CI)) {
-                                    errs() << "Potential leak!: " << I << "\n";
+                                if (free_blocks.empty() && !allocatedPtrReturned(CI)) {
+                                    ++leak_count;
+                                    errs() << "Memory leak!: " << I << "\n";
+                                    continue;
+                                }
+                                
+                                errs() << "Analyzing call graph...\n";
+                                if (guaranteesFree(F, CI->getParent())) {
+                                    errs() << "No leaks found\n";
+                                }
+                                else {
+                                    ++leak_count;
+                                    errs() << "Memory leak!: " << I << "\n";
                                 }
                             }
                         }
                     }
                 }
+            }
+            errs() << "\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\nTotal leaks: ";
+            if (leak_count) {
+                errs() << leak_count << "\n";
+            }
+            else {
+                errs() << "None\n";
             }
             return PreservedAnalyses::all();
         }

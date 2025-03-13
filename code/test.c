@@ -1,40 +1,28 @@
 /*
- * Based on CVE-2023-2700
+ * Based on CVE-2022-24959 (fixed)
  */
 
- #include <malloc.h>
-
- struct virPCIVirtualFunction {
-   char *ifname;
-   int *addr;
- };
+ #include <stddef.h>
+ #include <stdlib.h>
+ #include <string.h>
  
- struct _virPCIVirtualFunctionList {
-   struct virPCIVirtualFunction *functions;
-   size_t nfunctions;
-   size_t maxfunctions;
- };
- 
- typedef struct _virPCIVirtualFunctionList virPCIVirtualFunctionList;
- void virPCIVirtualFunctionListFree(virPCIVirtualFunctionList *list) {
- 
-   if (!list)
-     return;
- 
-   free(list->functions->ifname);
-   free(list->functions->addr);
-   free(list); // lost access to 'list->functions' so it can't be deallocated anymore
+ int foo(int n, const char *src) {
+   char *dst;
+   dst = malloc(n);
+   memcpy(dst, src, n);
+   if (dst == NULL) {
+     return -1;
+   }
+   if (dst[2] != 'c' || dst[0] > 'a') {
+     free(dst);
+     return -1;
+   }
+   free(dst);
+   return 0;
  }
  
  int main() {
- 
-   virPCIVirtualFunctionList *list =
-       (virPCIVirtualFunctionList *)malloc(sizeof(virPCIVirtualFunctionList));
-   list->functions = (struct virPCIVirtualFunction *)malloc(sizeof(struct virPCIVirtualFunction));
-   list->functions->ifname = (char *)malloc(sizeof(char));
-   list->functions->addr = (int *)malloc(sizeof(int));
-   virPCIVirtualFunctionListFree(list);
- 
-   return 0;
+   const char *s = "asd";
+   foo(3, s);
  }
  
