@@ -1,18 +1,17 @@
-#include "llvm/Passes/PassPlugin.h"
-#include "llvm/Passes/PassBuilder.h"
-#include "llvm/IR/Instruction.h"
-#include <llvm/IR/BasicBlock.h>
-#include <set>
+#include <llvm/Passes/PassPlugin.h>
+#include <llvm/Passes/PassBuilder.h>
 
 using namespace llvm;
 
-std::set<StringRef> alloc_funcs {"malloc", "calloc", "realloc", "_Znwm", "_Znam"};
-std::set<StringRef> free_funcs {"free", "_ZdlPv", "_ZdaPv"};
-std::set<CallInst*> free_calls;
+DenseSet<StringRef> alloc_funcs {"malloc", "calloc", "realloc", "_Znwm", "_Znam"};
+DenseSet<StringRef> free_funcs {"free", "_ZdlPv", "_ZdaPv"};
+DenseSet<CallInst*> free_calls;
+DenseSet<CallInst*> parent_frees;
+DenseSet<Value*> visited;
+SmallVector<unsigned> traced_children;
 
 namespace {
     struct LeakDetector : public PassInfoMixin<LeakDetector> {
-
         bool isAllocFunc(Function* F) const {
             StringRef name = F->getName();
             if (alloc_funcs.count(name) == 1) {
@@ -60,57 +59,98 @@ namespace {
             return false;
         }
 
-        void findAllFree(Value* val, DenseSet<Value*>& visited) const {
-            errs() << "Tracing ";
-            val->print(errs());
-            errs() << "\n";
+        void findAllFrees(Value* val, unsigned vec_ind) const {
             if (!val || visited.count(val)) {
                 return;
             }
             visited.insert(val);
 
+            /* errs() << "Tracing ";
+            val->print(errs());
+            if (Instruction *inst = dyn_cast<Instruction>(val)) {
+                errs() << " in " << inst->getParent()->getParent()->getName();
+            }
+            errs() << "\n"; */
+
+            if (auto *GI = dyn_cast<GetElementPtrInst>(val)) { // Traced value is a struct's field
+                unsigned op_ind = GI->getSourceElementType()->isPointerTy() ? 1 : 2;
+                if (ConstantInt *first_index = dyn_cast<ConstantInt>(GI->getOperand(op_ind))) {
+                    if (auto *LI = dyn_cast<LoadInst>(GI->getPointerOperand())) {
+                        if (visited.count(LI->getPointerOperand()) == 0) {
+                            /* errs() << "Traced value is a struct's field. Tracing parent: ";
+                            LI->print(errs());
+                            errs() << " ; index: " << first_index->getZExtValue() << "\n"; */
+                            traced_children.push_back(first_index->getZExtValue());
+                            findAllFrees(LI->getPointerOperand(), 1); // Trace parent structure
+                        }
+                    }
+                    else {
+                        if (visited.count(GI->getPointerOperand()) == 0) {
+                            /* errs() << "Traced value is a struct's field. Tracing parent: ";
+                            GI->print(errs());
+                            errs() << "\n"; */
+                            traced_children.push_back(first_index->getZExtValue());
+                            findAllFrees(GI->getPointerOperand(), 1); // Trace parent structure
+                        }
+                    }
+                }
+            }
+
             for (User* user : val->users()) {
                 if (auto* CI = dyn_cast<CallInst>(user)) {
-                    if (Function* callee = CI->getCalledFunction()) {
-                        if (isFreeFunction(callee)) {
+                    if (Function* called_func = CI->getCalledFunction()) {
+                        if (isFreeFunction(called_func)) {
                             if (CI->getArgOperand(0) == val) {
                                 errs() << "Found free: ";
                                 CI->print(errs());
                                 errs() << " in " << CI->getFunction()->getName() << "\n";
-                                free_calls.insert(CI);
-                                // return;
+                                if (vec_ind == 0 || vec_ind > traced_children.size()) {
+                                    free_calls.insert(CI);
+                                }
+                                else {
+                                    parent_frees.insert(CI);
+                                    errs() << "  (Lost access to child!)\n";
+                                }
                             }
                         }
-                        else if (!callee->isDeclaration()) {
+                        else if (!called_func->isDeclaration()) {
                             for (auto& arg : CI->args()) {
                                 if (arg->getType()->isPointerTy() && arg == val) {
-                                    unsigned idx = arg.getOperandNo();
-                                    findAllFree(callee->getArg(idx), visited);
-                                    // if (foundFree) return;
+                                    unsigned index = arg.getOperandNo();
+                                    findAllFrees(called_func->getArg(index), vec_ind);
                                 }
                             }
                         }
                     }
                 }
-                else if (isa<BitCastInst>(user) || 
-                        isa<GetElementPtrInst>(user) ||
+                else if (auto* GI = dyn_cast<GetElementPtrInst>(user)) {
+                    if (GI->getPointerOperand() == val && vec_ind != 0 && vec_ind <= traced_children.size()) {
+                        unsigned op_ind = GI->getSourceElementType()->isPointerTy() ? 1 : 2;
+                        if (ConstantInt *first_index = dyn_cast<ConstantInt>(GI->getOperand(op_ind))) {
+                            unsigned child_ind = traced_children[traced_children.size() - vec_ind];
+                            if (first_index->getZExtValue() == child_ind) {
+                                // errs() << "Tracing child again\n";
+                                findAllFrees(GI, vec_ind + 1);
+                            }
+                        }
+                    }
+
+                }
+                else if (auto* LI = dyn_cast<LoadInst>(user)) { // Traced value loaded into user
+                    if (LI->getPointerOperand() == val) {
+                        findAllFrees(user, vec_ind);
+                    }
+                }
+                else if (auto* SI = dyn_cast<StoreInst>(user)) { // Traced value stored into SI->getPointerOperand()
+                    if (SI->getValueOperand() == val) {
+                        findAllFrees(SI->getPointerOperand(), vec_ind);
+                    }
+                }
+                /* else if (isa<BitCastInst>(user) || 
                         isa<PHINode>(user) ||
                         isa<SelectInst>(user)) {
                     findAllFree(cast<Value>(user), visited);
-                    // if (foundFree) return;
-                }
-                else if (auto* LI = dyn_cast<LoadInst>(user)) {
-                    if (LI->getPointerOperand() == val) {
-                        findAllFree(user, visited);
-                        // if (foundFree) return;
-                    }
-                }
-                else if (auto* SI = dyn_cast<StoreInst>(user)) {
-                    if (SI->getValueOperand() == val) {
-                        findAllFree(SI->getPointerOperand(), visited);
-                        // if (foundFree) return;
-                    }
-                }
+                } */
             }
         }
 
@@ -121,15 +161,17 @@ namespace {
                         if (auto* CI = dyn_cast<CallInst>(&I)) {
                             if (isAllocFunc(CI->getCalledFunction())) {
                                 errs() << "---------------------------------------------------------------------------------\n";
-                                errs() << "Function: " << F.getName() << "\nFound allocation: " << I << "\n";
+                                errs() << "Found allocation: " << I;
+                                errs() << " in " << CI->getFunction()->getName() << "\n";
 
-                                DenseSet<Value*> visited;
-                                
+                                visited.clear();
                                 free_calls.clear();
-                                findAllFree(CI, visited);
+                                parent_frees.clear();
+                                traced_children.clear();
+                                findAllFrees(CI, 0);
 
                                 if (free_calls.empty() && !allocatedPtrReturned(CI)) {
-                                    errs() << "Potential leak: " << I << "\n";
+                                    errs() << "Potential leak!: " << I << "\n";
                                 }
                             }
                         }
@@ -145,7 +187,7 @@ extern "C" LLVM_ATTRIBUTE_WEAK PassPluginLibraryInfo llvmGetPassPluginInfo() {
     return {
         LLVM_PLUGIN_API_VERSION,
         "LeakDetector",
-        "v2.2",
+        "v2.3",
         [](PassBuilder& PB) {
             PB.registerPipelineParsingCallback(
                 [](StringRef Name, ModulePassManager& MPM, auto...) {

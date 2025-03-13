@@ -1,39 +1,40 @@
 /*
- *  Based on CVE-2023-28096
+ * Based on CVE-2023-2700
  */
 
  #include <malloc.h>
- #include <stdio.h>
 
+ struct virPCIVirtualFunction {
+   char *ifname;
+   int *addr;
+ };
  
-typedef struct cJSON {
-    struct cJSON *child;
-} cJSON;
-    
-cJSON *p;
-
- void parse_object(cJSON **item, char value) {
-   cJSON *child = NULL;
-   if (value != '{') {
-     goto fail;
-   }
+ struct _virPCIVirtualFunctionList {
+   struct virPCIVirtualFunction *functions;
+   size_t nfunctions;
+   size_t maxfunctions;
+ };
  
-   child = malloc(sizeof(cJSON));
-   (*item)->child = child;
-   if (!(*item)->child) {
-     goto fail;
-   }
- fail:
-   if ((*item)->child != NULL) {
-     free(child);
-     child = NULL;
-   }
+ typedef struct _virPCIVirtualFunctionList virPCIVirtualFunctionList;
+ void virPCIVirtualFunctionListFree(virPCIVirtualFunctionList *list) {
+ 
+   if (!list)
+     return;
+ 
+   free(list->functions->ifname);
+   free(list->functions->addr);
+   free(list); // lost access to 'list->functions' so it can't be deallocated anymore
  }
  
  int main() {
-   p = (cJSON*)malloc(sizeof(cJSON)); // Memory allocation
-   p->child = NULL;
-   char value = '1';
-   parse_object(&p, value);
- } // Allocated memory for 'p' is not freed
+ 
+   virPCIVirtualFunctionList *list =
+       (virPCIVirtualFunctionList *)malloc(sizeof(virPCIVirtualFunctionList));
+   list->functions = (struct virPCIVirtualFunction *)malloc(sizeof(struct virPCIVirtualFunction));
+   list->functions->ifname = (char *)malloc(sizeof(char));
+   list->functions->addr = (int *)malloc(sizeof(int));
+   virPCIVirtualFunctionListFree(list);
+ 
+   return 0;
+ }
  
