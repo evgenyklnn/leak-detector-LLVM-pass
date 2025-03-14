@@ -6,7 +6,7 @@ PASS=$(subst .cpp,.so,$(PASS_SOURCE))
 all: $(IR) $(PASS)
 
 $(IR): $(FILE)
-	clang -S -emit-llvm -O0 -Xclang -disable-O0-optnone -fno-discard-value-names $< -o $@
+	clang -S -emit-llvm -O0 -g -Xclang -disable-O0-optnone -fno-discard-value-names $< -o $@
 
 $(PASS): $(PASS_SOURCE)
 	clang++ -shared -fPIC -std=c++17 $< -o $@ `llvm-config --cxxflags --ldflags --system-libs --libs core analysis`

@@ -29,6 +29,39 @@ DenseMap<Function*, DenseSet<CallInst*>> calls;
 DenseSet<Value*> visited_uses;
 SmallVector<unsigned> traced_children;
 
+void instDebugPrint(Instruction& I, const char* error) {
+    if (DILocation *Loc = I.getDebugLoc()) {
+        DIFile *File = nullptr;
+        DIScope *Scope = Loc->getScope();
+
+        while (Scope && !(File = dyn_cast<DIFile>(Scope))) {
+            Scope = Scope->getScope();
+        }
+
+        if (File) {
+            StringRef path = File->getFilename();
+            StringRef dir = File->getDirectory();
+            unsigned line = Loc->getLine();
+            unsigned col = Loc->getColumn();
+
+            std::string full_path;
+            if (!dir.empty()) {
+                full_path = (dir + "/" + path).str();
+            } else {
+                full_path = path.str();
+            }
+
+            errs() << error << ": (function: " << I.getFunction()->getName() << ", line: " << line << ", column: " << col << ")\n";
+        } 
+        else {
+            errs() << "Error opening file\n";
+        }
+    } 
+    else {
+        errs() << "Unable to get debug info\n";
+    }
+}
+
 bool allocatedPtrReturned(Value* val) {
     for (User* user : val->users()) {
         if (auto* RI = dyn_cast<ReturnInst>(user)) {
@@ -70,7 +103,7 @@ bool isAllocFunc(Function* F) {
     return false;
 }
 
-bool isFreeFunction(const Function* func) {
+bool isFreeFunс(const Function* func) {
     if (!func) return false;
     StringRef name = func->getName();
     return free_funcs.count(name) == 1;
@@ -144,13 +177,14 @@ void tracePtr(Value* val, unsigned vec_ind) {
         errs() << "\n"; */
         if (auto* CI = dyn_cast<CallInst>(user)) {
             Function* called_func = CI->getCalledFunction();
-            if (isFreeFunction(called_func) && !alloc_inst.count(CI)) { // CI != traced_alloc : check that free isn't the same realloc as allocation
+            if (isFreeFunс(called_func) && !alloc_inst.count(CI)) { // CI != traced_alloc : check that free isn't the same realloc as allocation
                 if (CI->getArgOperand(0) == val) {
                     BasicBlock* BB = CI->getParent();
                     Function* F = CI->getFunction();
-                    errs() << "Free: ";
-                    CI->print(errs());
-                    errs() << " in " << F->getName() << "\n";
+                    // errs() << "Free: ";
+                    // CI->print(errs());
+                    instDebugPrint(*CI, "Free");
+                    // errs() << " in " << F->getName() << "\n";
 
                     if (vec_ind == 0 || vec_ind > traced_children.size()) { // Tracing val, not it's child
                         free_blocks[F].insert(BB);
@@ -159,9 +193,10 @@ void tracePtr(Value* val, unsigned vec_ind) {
                     else {
                         access_loss_blocks[F].insert(BB);
                         access_loss_insts[F].insert(CI);
-                        errs() << "Potential access loss (parent freed): ";
-                        CI->print(errs());
-                        errs() << "\n";
+                        // errs() << "Potential access loss (parent free): ";
+                        // CI->print(errs());
+                        instDebugPrint(*CI, "Potential access loss (parent free)");
+                        // errs() << "\n";
                     }
                 }
             }
@@ -200,31 +235,15 @@ void tracePtr(Value* val, unsigned vec_ind) {
                 if (isa<AllocaInst>(val)) {
                     access_loss_blocks[SI->getFunction()].insert(SI->getParent());
                     access_loss_insts[SI->getFunction()].insert(SI);
-                    errs() << "Potential access loss (override): "; // TODO: Handle lost access
-                    SI->print(errs());
-                    errs() << "\n";
+                    // errs() << "Potential access loss (override): "; // TODO: Handle lost access
+                    // SI->print(errs());
+                    instDebugPrint(*SI, "Potential access loss (override)");
+                    // errs() << "\n";
                 }
             }
         }
     }
 }
-
-/* bool aBeforeB(BasicBlock* BB, Instruction* a, Instruction* b) { // Doesn't compile :(
-    Function* F = BB->getParent();
-    DenseSet<Instruction> a_set;
-    a_set.insert(*a);
-    DenseSet<Instruction> b_set;
-    b_set.insert(*b);
-    for (Instruction& I : *BB) {
-        if (b_set.count(I)) {
-            return false;
-        }
-        else if (a_set.count(I)) {
-            return true;
-        }
-    }
-    return false;
-} */
 
 bool hasAvoidingPath(Function* F, BasicBlock* start) {
     errs() << "Analyzing " << F->getName() << " call graph...\n";
@@ -248,27 +267,33 @@ bool hasAvoidingPath(Function* F, BasicBlock* start) {
         }
         if (access_loss_blocks[F].count(BB)) {
             if (alloc_block.count(BB) && !allocBeforeLoss(BB)) {
-                errs() << "Loss before alloc\n";
+                // errs() << "Loss before alloc\n";
                 continue;
             }
             if (free_blocks[F].count(BB) && freeBeforeLoss(BB)) {
-                errs() << "Free before loss\n";
+                if (alloc_block.count(BB) && !allocBeforeFree(BB)) {
+                    // errs() << "Access lost!\n";
+                    instDebugPrint(**(access_loss_insts[F].begin()), "Access lost!");
+                    return false;
+                }
+                // errs() << "Free before loss\n";
                 continue;
             }
-            errs() << "Access lost!\n";
+            // errs() << "Access lost!\n";
+            instDebugPrint(**(access_loss_insts[F].begin()), "Access lost!");
             return false;
         }
         if (free_blocks[F].count(BB)) {
             if (alloc_block.count(BB) && !allocBeforeFree(BB)) {
-                errs() << "Free before alloc\n";
+                // errs() << "Free before alloc\n";
             }
             else {
                 continue;
             }
         }
-        errs() << "  " << F->getName() << ": " << BB->getName() << "\n";
+        // errs() << "  " << F->getName() << ": " << BB->getName() << "\n";
         if (exit_blocks.count(BB)) {
-            errs() << "(exit)" << "\n";
+            // errs() << "(exit)" << "\n";
             return false;
         }
             
@@ -308,8 +333,9 @@ namespace {
                         if (auto* CI = dyn_cast<CallInst>(&I)) {
                             if (isAllocFunc(CI->getCalledFunction())) {
                                 errs() << "\n---------------------------------------------------------------------------------\n";
-                                errs() << "Allocation: " << I;
-                                errs() << " in " << CI->getFunction()->getName() << "\n";
+                                // errs() << "Allocation: " << I;
+                                instDebugPrint(I, "Allocation");
+                                // errs() << " in " << CI->getFunction()->getName() << "\n";
 
                                 free_blocks.clear();
                                 access_loss_blocks.clear();
@@ -326,7 +352,8 @@ namespace {
 
                                 if (free_blocks.empty() && !allocatedPtrReturned(CI)) {
                                     ++leak_count;
-                                    errs() << "Memory leak!: " << I << "\n";
+                                    // errs() << "Memory leak!: " << I << "\n";
+                                    instDebugPrint(I, "Memory leak!");
                                     continue;
                                 }
                                 
@@ -335,7 +362,8 @@ namespace {
                                 }
                                 else {
                                     ++leak_count;
-                                    errs() << "Memory leak!: " << I << "\n";
+                                    // errs() << "Memory leak!: " << I << "\n";
+                                    instDebugPrint(I, "Memory leak!");
                                 }
                             }
                         }
