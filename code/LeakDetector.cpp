@@ -36,16 +36,16 @@ SmallVector<unsigned> traced_children;
 std::set<std::string> errors;
 
 enum FuncStatus {
-    NO_LEAK = 0,
-    LEAK = 1,
-    ACCESS_LOST = 2
+    NO_LEAK = 0, // Guaranteed free
+    LEAK = 1, // Has path avoiding frees
+    ACCESS_LOST = 2 // Access can be lost in this func
 };
 
 enum BlockStatus {
-    NORMAL,
-    AVOID,
-    FREE,
-    LOSS
+    NORMAL, // No changes of memory state
+    AVOID, // Memory can be freed in this block
+    FREE, // Guaranteed free in this block
+    LOSS // Access loss in this block
 };
 
 void instDebugPrint(Instruction& I, const char* error) {
@@ -68,7 +68,7 @@ void instDebugPrint(Instruction& I, const char* error) {
     }
 }
 
-void saveError(Instruction& allocation, Instruction& access_loss) {
+void saveError(Instruction& allocation, Instruction& access_loss) { // Access lost error
     std::string result;
     DILocation *loss_loc = access_loss.getDebugLoc();
     DILocation *alloc_loc = allocation.getDebugLoc();
@@ -183,7 +183,7 @@ bool isFreeFunс(const Function* func) {
     return free_funcs.count(name) == 1;
 }   
 
-void traceBool(Value* val, CmpInst::Predicate pred) {
+void traceBool(Value* val, CmpInst::Predicate pred) { // Detect null checks
     for (User* user: val->users()) {
         if (auto* BRI = dyn_cast<BranchInst>(user)) {
             if (BRI->getCondition() == val) {
@@ -298,7 +298,7 @@ void tracePtr(Value* val, unsigned vec_ind) {
                 }
             }
         }
-        else if (auto* ICI = dyn_cast<ICmpInst>(user)) {
+        else if (auto* ICI = dyn_cast<ICmpInst>(user)) { // Comparision with null
             if (ICI->getOperand(0) == val && isa<ConstantPointerNull>(ICI->getOperand(1)) || 
             ICI->getOperand(1) == val && isa<ConstantPointerNull>(ICI->getOperand(0))) {
                 traceBool(dyn_cast<Value>(ICI), ICI->getSignedPredicate());
@@ -307,7 +307,7 @@ void tracePtr(Value* val, unsigned vec_ind) {
     }
 }
 
-BlockStatus analyzeBlock(BasicBlock* BB) {
+BlockStatus analyzeBlock(BasicBlock* BB) { // Analyze block containing many poiner manipulations
     Function* F = BB->getParent();
     bool alloc_found = false;
     bool free_found = false;
@@ -321,13 +321,13 @@ BlockStatus analyzeBlock(BasicBlock* BB) {
                 saveError(**(alloc_inst.begin()), I);
                 return LOSS;
             }
-            if (free_found && !has_alloc) {
+            if (free_found && !has_alloc) { // Access lost after free and alloc
                 return AVOID;
             }
         }
         if (free_insts[F].count(&I)) {
             free_found = true;
-            if (alloc_found) {
+            if (alloc_found) { // Free after alloc
                 return FREE;
             }
             if (loss_found && !has_alloc) {
@@ -339,7 +339,7 @@ BlockStatus analyzeBlock(BasicBlock* BB) {
             alloc_found = true;
         }
     }
-    if (!alloc_found && free_found && loss_found) {
+    if (!alloc_found && free_found && loss_found) { // Access loss after free
         return AVOID;
     }
     return NORMAL;
@@ -381,7 +381,7 @@ FuncStatus analyzeFunction(Function* F, BasicBlock* start) {
                 ;
             }
         }
-        else if (block_type == 1) {
+        else if (block_type == 1) { // Siple block
             if (has_free) {
                 continue;
             }

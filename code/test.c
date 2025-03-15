@@ -1,19 +1,40 @@
-#include "HARD02.h"
-#include <stdlib.h>
+/*
+ * Based on CVE-2023-2700
+ */
 
-struct char2 *c2;
+ #include <malloc.h>
 
-void allocSite() {
-  c2 = (struct char2 *)malloc(sizeof(struct char2));
-  c2->a = (char *)malloc(sizeof(char));
-  c2->b = (char *)malloc(sizeof(char)); // Memory allocation
-}
-
-void freeSite() { free(c2->a); }
-
-int main() {
-  allocSite();
-  freeSite(); // Allocated memory for 'c2->a' is freed
-  free(c2);   // Allocated memory for 'c2' is freed and lost access to 'c2->b'
-  return 0;
-}
+ struct virPCIVirtualFunction {
+   char *ifname;
+   int *addr;
+ };
+ 
+ struct _virPCIVirtualFunctionList {
+   struct virPCIVirtualFunction *functions;
+   size_t nfunctions;
+   size_t maxfunctions;
+ };
+ 
+ typedef struct _virPCIVirtualFunctionList virPCIVirtualFunctionList;
+ void virPCIVirtualFunctionListFree(virPCIVirtualFunctionList *list) {
+ 
+   if (!list)
+     return;
+ 
+   free(list->functions->ifname);
+   free(list->functions->addr);
+   free(list); // lost access to 'list->functions' so it can't be deallocated anymore
+ }
+ 
+ int main() {
+ 
+   virPCIVirtualFunctionList *list =
+       (virPCIVirtualFunctionList *)malloc(sizeof(virPCIVirtualFunctionList));
+   list->functions = (struct virPCIVirtualFunction *)malloc(sizeof(struct virPCIVirtualFunction));
+   list->functions->ifname = (char *)malloc(sizeof(char));
+   list->functions->addr = (int *)malloc(sizeof(int));
+   virPCIVirtualFunctionListFree(list);
+ 
+   return 0;
+ }
+ 
