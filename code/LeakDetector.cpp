@@ -1,7 +1,11 @@
+#include <cstddef>
 #include <cstdlib>
 #include <llvm-18/llvm/ADT/SmallVector.h>
+#include <llvm-18/llvm/ADT/StringRef.h>
+#include <llvm-18/llvm/IR/InstrTypes.h>
 #include <llvm-18/llvm/IR/Instruction.h>
 #include <llvm-18/llvm/Support/Casting.h>
+#include <llvm-18/llvm/Support/raw_ostream.h>
 #include <llvm/Passes/PassPlugin.h>
 #include <llvm/Passes/PassBuilder.h>
 #include <llvm/ADT/DenseMap.h>
@@ -23,43 +27,110 @@ DenseMap<Function*, DenseSet<BasicBlock*>> free_blocks;
 DenseMap<Function*, DenseSet<BasicBlock*>> access_loss_blocks;
 DenseMap<Function*, DenseSet<Instruction*>> free_insts;
 DenseMap<Function*, DenseSet<Instruction*>> access_loss_insts;
+DenseMap<BasicBlock*, BasicBlock*> null_checks;
 DenseSet<BasicBlock*> alloc_block;
 DenseSet<Instruction*> alloc_inst;
 DenseMap<Function*, DenseSet<CallInst*>> calls;
 DenseSet<Value*> visited_uses;
 SmallVector<unsigned> traced_children;
+std::set<std::string> errors;
+
+enum FuncStatus {
+    NO_LEAK = 0,
+    LEAK = 1,
+    ACCESS_LOST = 2
+};
+
+enum BlockStatus {
+    NORMAL,
+    AVOID,
+    FREE,
+    LOSS
+};
 
 void instDebugPrint(Instruction& I, const char* error) {
-    if (DILocation *Loc = I.getDebugLoc()) {
-        DIFile *File = nullptr;
-        DIScope *Scope = Loc->getScope();
+    if (DILocation *loc = I.getDebugLoc()) {
+        DIFile *file = nullptr;
+        DIScope *scope = loc->getScope();
 
-        while (Scope && !(File = dyn_cast<DIFile>(Scope))) {
-            Scope = Scope->getScope();
+        while (scope && !(file = dyn_cast<DIFile>(scope))) {
+            scope = scope->getScope();
         }
 
-        if (File) {
-            StringRef path = File->getFilename();
-            StringRef dir = File->getDirectory();
-            unsigned line = Loc->getLine();
-            unsigned col = Loc->getColumn();
+        if (file) {
+            StringRef path = file->getFilename();
+            StringRef dir = file->getDirectory();
+            unsigned line = loc->getLine();
+            unsigned col = loc->getColumn();
 
-            std::string full_path;
-            if (!dir.empty()) {
-                full_path = (dir + "/" + path).str();
-            } else {
-                full_path = path.str();
-            }
-
-            errs() << error << ": (function: " << I.getFunction()->getName() << ", line: " << line << ", column: " << col << ")\n";
-        } 
-        else {
-            errs() << "Error opening file\n";
+            errs() << error << " - function: " << I.getFunction()->getName() << ", line: " << line << ", column: " << col << "\n";
         }
-    } 
-    else {
-        errs() << "Unable to get debug info\n";
     }
+}
+
+void saveError(Instruction& allocation, Instruction& access_loss) {
+    std::string result;
+    DILocation *loss_loc = access_loss.getDebugLoc();
+    DILocation *alloc_loc = allocation.getDebugLoc();
+    DIFile *file = nullptr;
+    DIScope *loss_scope = loss_loc->getScope();
+    DIScope *alloc_scope = alloc_loc->getScope();
+
+    while (loss_scope && !(file = dyn_cast<DIFile>(loss_scope))) {
+        loss_scope = loss_scope->getScope();
+    }
+    while (alloc_scope && !(file = dyn_cast<DIFile>(alloc_scope))) {
+        alloc_scope = alloc_scope->getScope();
+    }
+
+    if (file) {
+        StringRef path = file->getFilename();
+        StringRef dir = file->getDirectory();
+        unsigned loss_line = loss_loc->getLine();
+        unsigned loss_col = loss_loc->getColumn();
+        unsigned alloc_line = alloc_loc->getLine();
+        unsigned alloc_col = alloc_loc->getColumn();
+        result = "  function: ";
+        result.append(access_loss.getFunction()->getName());
+        result.append(", line: ");
+        result.append(std::to_string(loss_line));
+        result.append(", column: ");
+        result.append(std::to_string(loss_col));
+        result.append(" - Lost access to memory allocated at function ");
+        result.append(allocation.getFunction()->getName());
+        result.append(", line ");
+        result.append(std::to_string(alloc_line));
+        result.append(", column ");
+        result.append(std::to_string(alloc_col));
+        result.append(".\n");
+        errors.insert(result);
+    } 
+}
+
+void saveError(Instruction& allocation) {
+    std::string result;
+    DILocation *alloc_loc = allocation.getDebugLoc();
+    DIFile *file = nullptr;
+    DIScope *scope = alloc_loc->getScope();
+
+    while (scope && !(file = dyn_cast<DIFile>(scope))) {
+        scope = scope->getScope();
+    }
+
+    if (file) {
+        StringRef path = file->getFilename();
+        StringRef dir = file->getDirectory();
+        unsigned alloc_line = alloc_loc->getLine();
+        unsigned alloc_col = alloc_loc->getColumn();
+        result = "  function: ";
+        result.append(allocation.getFunction()->getName());
+        result.append(", line: ");
+        result.append(std::to_string(alloc_line));
+        result.append(", column: ");
+        result.append(std::to_string(alloc_col));
+        result.append(" - Memory free not guaranteed.\n");
+        errors.insert(result);
+    } 
 }
 
 bool allocatedPtrReturned(Value* val) {
@@ -90,6 +161,9 @@ bool isAllocFunc(Function* F) {
         for (BasicBlock& BB : *F) {
             for (Instruction& I : BB) {
                 if (auto* CI = dyn_cast<CallInst>(&I)) {
+                    if (CI->getCalledFunction()->getName() == F->getName()) { // Recursion found
+                        return false;
+                    }
                     if (isAllocFunc(CI->getCalledFunction()) && allocatedPtrReturned(CI)) {
                         errs() << "\n---------------------------------------------------------------------------------\n";
                         errs() << F->getName() << " is a custom allocation function\n";
@@ -107,45 +181,28 @@ bool isFreeFunс(const Function* func) {
     if (!func) return false;
     StringRef name = func->getName();
     return free_funcs.count(name) == 1;
-}
+}   
 
-bool allocBeforeFree(BasicBlock* BB) {
-    Function* F = BB->getParent();
-    for (Instruction& I : *BB) {
-        if (alloc_inst.count(&I)) {
-            return true;
-        }
-        if (free_insts[F].count(&I)) {
-            return false;
+void traceBool(Value* val, CmpInst::Predicate pred) {
+    for (User* user: val->users()) {
+        if (auto* BRI = dyn_cast<BranchInst>(user)) {
+            if (BRI->getCondition() == val) {
+                BasicBlock* BB;
+                Function* F = BRI->getFunction();
+                if (pred == CmpInst::Predicate::ICMP_EQ) { // if (ptr == null) {error;}
+                    BB = BRI->getSuccessor(0);
+                    null_checks[BRI->getParent()] = BB;
+                    instDebugPrint(*BRI, "Null check");
+                }
+                else if (pred == CmpInst::Predicate::ICMP_NE) { // if (ptr != null) {no error;} else {error}
+                    BB = BRI->getSuccessor(1);
+                    null_checks[BRI->getParent()] = BB;
+                    instDebugPrint(*BRI, "Null check");
+                }
+                return;
+            }
         }
     }
-    return false;
-}
-
-bool allocBeforeLoss(BasicBlock* BB) {
-    Function* F = BB->getParent();
-    for (Instruction& I : *BB) {
-        if (alloc_inst.count(&I)) {
-            return true;
-        }
-        if (access_loss_insts[F].count(&I)) {
-            return false;
-        }
-    }
-    return false;
-}
-
-bool freeBeforeLoss(BasicBlock* BB) {
-    Function* F = BB->getParent();
-    for (Instruction& I : *BB) {
-        if (free_insts[F].count(&I)) {
-            return true;
-        }
-        if (access_loss_insts[F].count(&I)) {
-            return false;
-        }
-    }
-    return false;
 }
 
 void tracePtr(Value* val, unsigned vec_ind) {
@@ -153,6 +210,11 @@ void tracePtr(Value* val, unsigned vec_ind) {
         return;
     }
     visited_uses.insert(val);
+    // errs() << "Tracing " << *val << "\n";
+
+    if (auto* LI = dyn_cast<LoadInst>(val)) {
+        tracePtr(LI->getPointerOperand(), vec_ind);
+    }
 
     if (auto *GI = dyn_cast<GetElementPtrInst>(val)) { // Traced value is a struct's field
         unsigned op_ind = GI->getSourceElementType()->isPointerTy() ? 1 : 2;
@@ -160,12 +222,14 @@ void tracePtr(Value* val, unsigned vec_ind) {
             if (auto *LI = dyn_cast<LoadInst>(GI->getPointerOperand())) {
                 if (visited_uses.count(LI->getPointerOperand()) == 0) {
                     traced_children.push_back(first_index->getZExtValue());
+                    // errs() << "Tracing parent - " << *(LI->getPointerOperand()) << "\n";
                     tracePtr(LI->getPointerOperand(), 1); // Trace parent structure
                 }
             }
             else {
                 if (visited_uses.count(GI->getPointerOperand()) == 0) {
                     traced_children.push_back(first_index->getZExtValue());
+                    // errs() << "Tracing parent - " << *(GI->getPointerOperand()) << "\n";
                     tracePtr(GI->getPointerOperand(), 1); // Trace parent structure
                 }
             }
@@ -181,22 +245,16 @@ void tracePtr(Value* val, unsigned vec_ind) {
                 if (CI->getArgOperand(0) == val) {
                     BasicBlock* BB = CI->getParent();
                     Function* F = CI->getFunction();
-                    // errs() << "Free: ";
-                    // CI->print(errs());
-                    instDebugPrint(*CI, "Free");
-                    // errs() << " in " << F->getName() << "\n";
-
+                    
                     if (vec_ind == 0 || vec_ind > traced_children.size()) { // Tracing val, not it's child
+                        instDebugPrint(*CI, "Free");
                         free_blocks[F].insert(BB);
                         free_insts[F].insert(CI);
                     }
                     else {
                         access_loss_blocks[F].insert(BB);
                         access_loss_insts[F].insert(CI);
-                        // errs() << "Potential access loss (parent free): ";
-                        // CI->print(errs());
                         instDebugPrint(*CI, "Potential access loss (parent free)");
-                        // errs() << "\n";
                     }
                 }
             }
@@ -226,6 +284,7 @@ void tracePtr(Value* val, unsigned vec_ind) {
             if (LI->getPointerOperand() == val) {
                 tracePtr(user, vec_ind);
             }
+            tracePtr(LI->getPointerOperand(), vec_ind);
         }
         else if (auto* SI = dyn_cast<StoreInst>(user)) { // Traced value stored into SI->getPointerOperand()
             if (SI->getValueOperand() == val) {
@@ -235,17 +294,58 @@ void tracePtr(Value* val, unsigned vec_ind) {
                 if (isa<AllocaInst>(val)) {
                     access_loss_blocks[SI->getFunction()].insert(SI->getParent());
                     access_loss_insts[SI->getFunction()].insert(SI);
-                    // errs() << "Potential access loss (override): "; // TODO: Handle lost access
-                    // SI->print(errs());
                     instDebugPrint(*SI, "Potential access loss (override)");
-                    // errs() << "\n";
                 }
+            }
+        }
+        else if (auto* ICI = dyn_cast<ICmpInst>(user)) {
+            if (ICI->getOperand(0) == val && isa<ConstantPointerNull>(ICI->getOperand(1)) || 
+            ICI->getOperand(1) == val && isa<ConstantPointerNull>(ICI->getOperand(0))) {
+                traceBool(dyn_cast<Value>(ICI), ICI->getSignedPredicate());
             }
         }
     }
 }
 
-bool hasAvoidingPath(Function* F, BasicBlock* start) {
+BlockStatus analyzeBlock(BasicBlock* BB) {
+    Function* F = BB->getParent();
+    bool alloc_found = false;
+    bool free_found = false;
+    bool loss_found = false;
+    bool has_alloc = alloc_block.count(BB);
+
+    for (Instruction& I : *BB) {
+        if (access_loss_insts[F].count(&I)) {
+            loss_found = true;
+            if (alloc_found) {
+                saveError(**(alloc_inst.begin()), I);
+                return LOSS;
+            }
+            if (free_found && !has_alloc) {
+                return AVOID;
+            }
+        }
+        if (free_insts[F].count(&I)) {
+            free_found = true;
+            if (alloc_found) {
+                return FREE;
+            }
+            if (loss_found && !has_alloc) {
+                saveError(**(alloc_inst.begin()), I);
+                return LOSS;
+            }
+        }
+        if (alloc_inst.count(&I)) {
+            alloc_found = true;
+        }
+    }
+    if (!alloc_found && free_found && loss_found) {
+        return AVOID;
+    }
+    return NORMAL;
+}
+
+FuncStatus analyzeFunction(Function* F, BasicBlock* start) {
     errs() << "Analyzing " << F->getName() << " call graph...\n";
     DenseSet<BasicBlock*> visited_blocks;
     SmallVector<BasicBlock*> worklist;
@@ -259,65 +359,69 @@ bool hasAvoidingPath(Function* F, BasicBlock* start) {
     
     worklist.push_back(start);
     
-    while (!worklist.empty()) {
+    while (!worklist.empty()) { // BFS avioding free_blocks
         BasicBlock *BB = worklist.pop_back_val();
 
         if (!visited_blocks.insert(BB).second) {
             continue;
         }
-        if (access_loss_blocks[F].count(BB)) {
-            if (alloc_block.count(BB) && !allocBeforeLoss(BB)) {
-                // errs() << "Loss before alloc\n";
-                continue;
-            }
-            if (free_blocks[F].count(BB) && freeBeforeLoss(BB)) {
-                if (alloc_block.count(BB) && !allocBeforeFree(BB)) {
-                    // errs() << "Access lost!\n";
-                    instDebugPrint(**(access_loss_insts[F].begin()), "Access lost!");
-                    return false;
-                }
-                // errs() << "Free before loss\n";
-                continue;
-            }
-            // errs() << "Access lost!\n";
-            instDebugPrint(**(access_loss_insts[F].begin()), "Access lost!");
-            return false;
-        }
-        if (free_blocks[F].count(BB)) {
-            if (alloc_block.count(BB) && !allocBeforeFree(BB)) {
-                // errs() << "Free before alloc\n";
-            }
-            else {
-                continue;
+
+        unsigned has_free = free_blocks[F].count(BB);
+        unsigned has_loss = access_loss_blocks[F].count(BB);
+        unsigned block_type = alloc_block.count(BB) + has_free + has_loss;
+        if (block_type > 1) {
+            switch (analyzeBlock(BB)) {
+                case AVOID:
+                    continue;
+                case FREE:
+                    return NO_LEAK;
+                case LOSS:
+                    return ACCESS_LOST;
+                default:
+                ;
             }
         }
-        // errs() << "  " << F->getName() << ": " << BB->getName() << "\n";
-        if (exit_blocks.count(BB)) {
-            // errs() << "(exit)" << "\n";
-            return false;
+        else if (block_type == 1) {
+            if (has_free) {
+                continue;
+            }
+            if (has_loss) {
+                saveError(**(alloc_inst.begin()), **(access_loss_insts[F].begin()));
+                return ACCESS_LOST;
+            }
         }
-            
-        for (BasicBlock *Succ : successors(BB)) {
-            worklist.push_back(Succ);
+        // errs() << BB->getName() << "\n";
+        if (exit_blocks.count(BB)) { // Found avoiding path
+            return LEAK;
+        }
+        
+        for (BasicBlock *succ : successors(BB)) {
+            if (!null_checks[BB] || null_checks[BB]->getName() != succ->getName()) {
+                worklist.push_back(succ);
+            }
         }
     }
-    return true;
+    return NO_LEAK;
 }
 
-bool guaranteesFree(Function& F, BasicBlock* start) {
+FuncStatus guaranteesFree(Function& F, BasicBlock* start) {
     errs() << "Checking if " << F.getName() << " guarantees free...\n";
     for (auto call = calls[&F].begin(); call != calls[&F].end(); ++call) {
         Function* called_func = (*call)->getCalledFunction();
-        if (guaranteesFree(*(called_func), &called_func->front())) {
+        if (called_func->getName() == F.getName()) { // Recursion found
+            return LEAK;
+        }
+        FuncStatus result = guaranteesFree(*(called_func), &called_func->front());
+        if (result == NO_LEAK) {
             free_blocks[&F].insert((*call)->getParent());
             free_insts[&F].insert(*call);
         }
+        else if (result == ACCESS_LOST) {
+            return ACCESS_LOST;
+        }
     }
 
-    if (hasAvoidingPath(&F, start)) {
-        return true;
-    }
-    return false;
+    return analyzeFunction(&F, start);
 }
 
 namespace {
@@ -338,13 +442,14 @@ namespace {
                                 // errs() << " in " << CI->getFunction()->getName() << "\n";
 
                                 free_blocks.clear();
-                                access_loss_blocks.clear();
                                 free_insts.clear();
+                                access_loss_blocks.clear();
                                 access_loss_insts.clear();
                                 alloc_block.clear();
                                 alloc_block.insert(&BB);
                                 alloc_inst.clear();
                                 alloc_inst.insert(CI);
+                                null_checks.clear();
                                 calls.clear();
                                 visited_uses.clear();
                                 traced_children.clear();
@@ -352,17 +457,34 @@ namespace {
 
                                 if (free_blocks.empty() && !allocatedPtrReturned(CI)) {
                                     ++leak_count;
-                                    // errs() << "Memory leak!: " << I << "\n";
                                     instDebugPrint(I, "Memory leak!");
+                                    saveError(I);
                                     continue;
                                 }
+
+                                for (auto func = free_blocks.begin(); func != free_blocks.end(); ++func) {
+                                    for (auto* user : func->getFirst()->users()) {
+                                        if (auto* CI = dyn_cast<CallInst>(user)) {
+                                            if (CI->getFunction() == &F) {
+                                                calls[&F].insert(CI);
+                                            }
+                                        }
+                                    }
+                                }
                                 
-                                if (guaranteesFree(F, CI->getParent())) {
+                                FuncStatus result = guaranteesFree(F, CI->getParent());
+                                if (result == NO_LEAK) {
                                     errs() << "No leaks found\n";
+                                }
+                                else if (result == LEAK) {
+                                    ++leak_count;
+                                    instDebugPrint(I, "Memory leak!");
+                                    if (errors.size() < leak_count) {
+                                        saveError(I);
+                                    }
                                 }
                                 else {
                                     ++leak_count;
-                                    // errs() << "Memory leak!: " << I << "\n";
                                     instDebugPrint(I, "Memory leak!");
                                 }
                             }
@@ -370,9 +492,12 @@ namespace {
                     }
                 }
             }
-            errs() << "\n***********************************\nTotal leaks: ";
+            errs() << "\n***********************************\nTotal leaks - ";
             if (leak_count) {
-                errs() << leak_count << "\n";
+                errs() << leak_count << ":\n";
+                for (auto err : errors) {
+                    errs() << err;
+                }
             }
             else {
                 errs() << "None\n";
@@ -386,7 +511,7 @@ extern "C" LLVM_ATTRIBUTE_WEAK PassPluginLibraryInfo llvmGetPassPluginInfo() {
     return {
         LLVM_PLUGIN_API_VERSION,
         "LeakDetector",
-        "v2.3",
+        "v3.0",
         [](PassBuilder& PB) {
             PB.registerPipelineParsingCallback(
                 [](StringRef Name, ModulePassManager& MPM, auto...) {

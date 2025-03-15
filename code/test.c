@@ -1,12 +1,19 @@
+#include "HARD02.h"
 #include <stdlib.h>
 
+struct char2 *c2;
+
+void allocSite() {
+  c2 = (struct char2 *)malloc(sizeof(struct char2));
+  c2->a = (char *)malloc(sizeof(char));
+  c2->b = (char *)malloc(sizeof(char)); // Memory allocation
+}
+
+void freeSite() { free(c2->a); }
+
 int main() {
-    int* a;
-    free(a);
-    a = (int*)malloc(sizeof(int));
-    a = NULL;
-    a = (int*)realloc(a, sizeof(int) * 2);
-    int b = 0; 
-    free(a);
-    a = &b;
+  allocSite();
+  freeSite(); // Allocated memory for 'c2->a' is freed
+  free(c2);   // Allocated memory for 'c2' is freed and lost access to 'c2->b'
+  return 0;
 }
