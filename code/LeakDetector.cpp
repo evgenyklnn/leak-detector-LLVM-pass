@@ -1,5 +1,3 @@
-#include <cstddef>
-#include <cstdlib>
 #include <llvm-18/llvm/ADT/SmallVector.h>
 #include <llvm-18/llvm/ADT/StringRef.h>
 #include <llvm-18/llvm/IR/InstrTypes.h>
@@ -291,11 +289,9 @@ void tracePtr(Value* val, unsigned vec_ind) {
                 tracePtr(SI->getPointerOperand(), vec_ind);
             }
             else if (SI->getPointerOperand() == val && !visited_uses.count(SI->getValueOperand())) {
-                if (isa<AllocaInst>(val)) {
-                    access_loss_blocks[SI->getFunction()].insert(SI->getParent());
-                    access_loss_insts[SI->getFunction()].insert(SI);
-                    instDebugPrint(*SI, "Potential access loss (override)");
-                }
+                access_loss_blocks[SI->getFunction()].insert(SI->getParent());
+                access_loss_insts[SI->getFunction()].insert(SI);
+                instDebugPrint(*SI, "Potential access loss (override)");
             }
         }
         else if (auto* ICI = dyn_cast<ICmpInst>(user)) { // Comparision with null
@@ -346,7 +342,7 @@ BlockStatus analyzeBlock(BasicBlock* BB) { // Analyze block containing many poin
 }
 
 FuncStatus analyzeFunction(Function* F, BasicBlock* start) {
-    errs() << "Analyzing " << F->getName() << " call graph...\n";
+    errs() << "Analyzing " << F->getName() << " control flow graph...\n";
     DenseSet<BasicBlock*> visited_blocks;
     SmallVector<BasicBlock*> worklist;
     DenseSet<BasicBlock*> exit_blocks;
@@ -381,7 +377,7 @@ FuncStatus analyzeFunction(Function* F, BasicBlock* start) {
                 ;
             }
         }
-        else if (block_type == 1) { // Siple block
+        else if (block_type == 1) { // Simple block
             if (has_free) {
                 continue;
             }
