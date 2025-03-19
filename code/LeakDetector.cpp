@@ -155,12 +155,12 @@ bool isAllocFunc(Function* F) {
         for (BasicBlock& BB : *F) {
             for (Instruction& I : BB) {
                 if (auto* CI = dyn_cast<CallInst>(&I)) {
-                    if (CI->getCalledFunction()->getName() == F->getName()) { // Recursion found
+                    if (CI->getCalledFunction()->getName() == name) { // Recursion found
                         return false;
                     }
                     if (isAllocFunc(CI->getCalledFunction()) && allocatedPtrReturned(CI)) {
                         errs() << "\n---------------------------------------------------------------------------------\n";
-                        errs() << F->getName() << " is a custom allocation function\n";
+                        errs() << name << " is a custom allocation function\n";
                         alloc_funcs.insert(CI->getFunction()->getName());
                         return true;
                     }
@@ -421,13 +421,10 @@ namespace {
         PreservedAnalyses run(Module& M, ModuleAnalysisManager& AM) {
             unsigned leak_count = 0;
             for (Function& F : M) {
-                if (isAllocFunc(&F)) {
-                    continue;
-                }
                 for (BasicBlock& BB : F) {
                     for (Instruction& I : BB) {
                         if (auto* CI = dyn_cast<CallInst>(&I)) {
-                            if (isAllocFunc(CI->getCalledFunction())) {
+                            if (CI->getCalledFunction() && isAllocFunc(CI->getCalledFunction())) {
                                 errs() << "\n---------------------------------------------------------------------------------\n";
                                 // errs() << "Allocation: " << I;
                                 instDebugPrint(I, "Allocation");
