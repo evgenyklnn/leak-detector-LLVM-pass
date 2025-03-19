@@ -1,13 +1,8 @@
-#include <llvm-18/llvm/ADT/SmallVector.h>
-#include <llvm-18/llvm/ADT/StringRef.h>
-#include <llvm-18/llvm/IR/InstrTypes.h>
-#include <llvm-18/llvm/IR/Instruction.h>
-#include <llvm-18/llvm/Support/Casting.h>
-#include <llvm-18/llvm/Support/raw_ostream.h>
 #include <llvm/Passes/PassPlugin.h>
 #include <llvm/Passes/PassBuilder.h>
 #include <llvm/ADT/DenseMap.h>
 #include <llvm/ADT/DenseSet.h>
+#include <llvm/ADT/SmallVector.h>
 #include <llvm/IR/PassManager.h>
 #include <llvm/IR/BasicBlock.h>
 #include <llvm/IR/Instructions.h>
@@ -15,6 +10,7 @@
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/Function.h>
 #include <llvm/Analysis/CFG.h>
+#include <set>
 
 using namespace llvm;
 
