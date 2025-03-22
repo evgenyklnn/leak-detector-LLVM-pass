@@ -95,7 +95,7 @@ void saveError(Instruction& allocation, Instruction& access_loss) { // Access lo
         result.append(std::to_string(alloc_line));
         result.append(", column ");
         result.append(std::to_string(alloc_col));
-        result.append(" - access_lost at file: ");
+        result.append(" - access lost at file: ");
         result.append(loss_file->getFilename());
         result.append(", function: ");
         result.append(access_loss.getFunction()->getName());
@@ -209,15 +209,17 @@ void traceBool(Value* val, CmpInst::Predicate pred) { // Detect null checks
     }
 }
 
-void tracePtr(Value* val, unsigned vec_ind) {
+bool tracePtr(Value* val, unsigned vec_ind) {
     if (!val || visited_uses.count(val)) {
-        return;
+        return false;
     }
     visited_uses.insert(val);
     // errs() << "Tracing " << *val << "\n";
 
     if (auto* LI = dyn_cast<LoadInst>(val)) {
-        tracePtr(LI->getPointerOperand(), vec_ind);
+        if (tracePtr(LI->getPointerOperand(), vec_ind)) {
+            return true;
+        }
     }
 
     if (auto *GI = dyn_cast<GetElementPtrInst>(val)) { // Traced value is a struct's field
@@ -227,13 +229,17 @@ void tracePtr(Value* val, unsigned vec_ind) {
                 if (auto *LI = dyn_cast<LoadInst>(GI->getPointerOperand())) {
                     if (visited_uses.count(LI->getPointerOperand()) == 0) {
                         traced_children.push_back(first_index->getZExtValue());
-                        tracePtr(LI->getPointerOperand(), 1); // Trace parent structure
+                        if (tracePtr(LI->getPointerOperand(), 1)) {
+                            return true;
+                        } // Trace parent structure
                     }
                 }
                 else {
                     if (visited_uses.count(GI->getPointerOperand()) == 0) {
                         traced_children.push_back(first_index->getZExtValue());
-                        tracePtr(GI->getPointerOperand(), 1); // Trace parent structure
+                        if (tracePtr(GI->getPointerOperand(), 1)) {
+                            return true;
+                        } // Trace parent structure
                     }
                 }
             }
@@ -267,7 +273,9 @@ void tracePtr(Value* val, unsigned vec_ind) {
                         if (arg->getType()->isPointerTy() && arg == val) {
                             calls[CI->getFunction()].insert(CI);
                             unsigned index = arg.getOperandNo();
-                            tracePtr(called_func->getArg(index), vec_ind);
+                            if (tracePtr(called_func->getArg(index), vec_ind)) {
+                                return true;
+                            }
                         }
                     }
                 }
@@ -280,7 +288,9 @@ void tracePtr(Value* val, unsigned vec_ind) {
                     if (ConstantInt *first_index = cast<ConstantInt>(GI->getOperand(op_ind))) {
                         unsigned child_ind = traced_children[traced_children.size() - vec_ind];
                         if (first_index->getZExtValue() == child_ind) { // Got pointer to traced child
-                            tracePtr(GI, vec_ind + 1);
+                            if (tracePtr(GI, vec_ind + 1)) {
+                                return true;
+                            }
                         }
                     }
                 }
@@ -289,13 +299,17 @@ void tracePtr(Value* val, unsigned vec_ind) {
         }
         else if (auto* LI = dyn_cast<LoadInst>(user)) { // Traced value loaded into user
             if (LI->getPointerOperand() == val) {
-                tracePtr(user, vec_ind);
+                if (tracePtr(user, vec_ind)) {
+                    return true;
+                }
             }
             // tracePtr(LI->getPointerOperand(), vec_ind);
         }
         else if (auto* SI = dyn_cast<StoreInst>(user)) { // Traced value stored into SI->getPointerOperand()
             if (SI->getValueOperand() == val) {
-                tracePtr(SI->getPointerOperand(), vec_ind);
+                if(tracePtr(SI->getPointerOperand(), vec_ind)) {
+                    return true;
+                }
             }
             else if (SI->getPointerOperand() == val && !visited_uses.count(SI->getValueOperand())) {
                 access_loss_blocks[SI->getFunction()].insert(SI->getParent());
@@ -309,7 +323,13 @@ void tracePtr(Value* val, unsigned vec_ind) {
                 traceBool(dyn_cast<Value>(ICI), ICI->getSignedPredicate());
             }
         }
+        else if (auto* RI = dyn_cast<ReturnInst>(user)) {
+            if (RI->getFunction()->getName() == (*(alloc_inst.begin()))->getFunction()->getName()) { // Pointer returned from the function where it was allocated
+                return true;
+            }
+        }
     }
+    return false;
 }
 
 BlockStatus analyzeBlock(BasicBlock* BB) { // Analyze block containing many poiner manipulations
@@ -456,7 +476,10 @@ namespace {
                                 calls.clear();
                                 visited_uses.clear();
                                 traced_children.clear();
-                                tracePtr(CI, 0);
+                                if(tracePtr(CI, 0)) {
+                                    errs() << "Found return\n";
+                                    continue;
+                                }
 
                                 if (free_blocks.empty() && !allocatedPtrReturned(CI)) {
                                     ++leak_count;
