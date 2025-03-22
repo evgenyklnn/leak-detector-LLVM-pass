@@ -3,7 +3,7 @@ IR=$(patsubst %.c,%.ll,$(FILE))
 PASS_SOURCE=LeakDetector.cpp
 PASS=$(patsubst %.cpp,%.so,$(PASS_SOURCE))
 
-all: $(PASS)
+all: $(PASS) $(IR)
 
 $(IR): $(FILE)
 	clang -S -emit-llvm -O0 -g -Xclang -disable-O0-optnone -fno-discard-value-names $< -o $@
@@ -11,7 +11,7 @@ $(IR): $(FILE)
 $(PASS): $(PASS_SOURCE)
 	clang++ -shared -fPIC -std=c++17 $< -o $@ `llvm-config --cxxflags --ldflags --system-libs --libs core analysis`
 
-run: all $(IR)
+run: all
 	opt -load-pass-plugin=./$(PASS) -passes=leak-detect -disable-output $(IR)
 
 clean:

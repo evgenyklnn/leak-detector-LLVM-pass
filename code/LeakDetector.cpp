@@ -52,12 +52,10 @@ void instDebugPrint(Instruction& I, const char* error) {
         }
 
         if (file) {
-            StringRef path = file->getFilename();
-            StringRef dir = file->getDirectory();
             unsigned line = loc->getLine();
             unsigned col = loc->getColumn();
 
-            errs() << error << " - function: " << I.getFunction()->getName() << ", line: " << line << ", column: " << col << "\n";
+            errs() << error << " - file: " << file->getFilename() << ", function: " << I.getFunction()->getName() << ", line: " << line << ", column: " << col << "\n";
         }
     }
 }
@@ -66,36 +64,45 @@ void saveError(Instruction& allocation, Instruction& access_loss) { // Access lo
     std::string result;
     DILocation *loss_loc = access_loss.getDebugLoc();
     DILocation *alloc_loc = allocation.getDebugLoc();
-    DIFile *file = nullptr;
+    if (!alloc_loc || !loss_loc) {
+        errors.insert("Unable to get debug info\n");
+        return;
+    }
+    DIFile *loss_file = nullptr;
+    DIFile *alloc_file = nullptr;
     DIScope *loss_scope = loss_loc->getScope();
     DIScope *alloc_scope = alloc_loc->getScope();
 
-    while (loss_scope && !(file = dyn_cast<DIFile>(loss_scope))) {
+    while (loss_scope && !(loss_file = dyn_cast<DIFile>(loss_scope))) {
         loss_scope = loss_scope->getScope();
     }
-    while (alloc_scope && !(file = dyn_cast<DIFile>(alloc_scope))) {
+    while (alloc_scope && !(alloc_file = dyn_cast<DIFile>(alloc_scope))) {
         alloc_scope = alloc_scope->getScope();
     }
 
-    if (file) {
-        StringRef path = file->getFilename();
-        StringRef dir = file->getDirectory();
+    if (loss_file) {
+        StringRef path = loss_file->getFilename();
+        StringRef dir = loss_file->getDirectory();
         unsigned loss_line = loss_loc->getLine();
         unsigned loss_col = loss_loc->getColumn();
         unsigned alloc_line = alloc_loc->getLine();
         unsigned alloc_col = alloc_loc->getColumn();
-        result = "  function: ";
-        result.append(access_loss.getFunction()->getName());
-        result.append(", line: ");
-        result.append(std::to_string(loss_line));
-        result.append(", column: ");
-        result.append(std::to_string(loss_col));
-        result.append(" - Lost access to memory allocated at function ");
+        result = "file: ";
+        result.append(alloc_file->getFilename());
+        result.append(", function ");
         result.append(allocation.getFunction()->getName());
         result.append(", line ");
         result.append(std::to_string(alloc_line));
         result.append(", column ");
         result.append(std::to_string(alloc_col));
+        result.append(" - access_lost at file: ");
+        result.append(loss_file->getFilename());
+        result.append(", function: ");
+        result.append(access_loss.getFunction()->getName());
+        result.append(", line: ");
+        result.append(std::to_string(loss_line));
+        result.append(", column: ");
+        result.append(std::to_string(loss_col));
         result.append(".\n");
         errors.insert(result);
     } 
@@ -116,7 +123,10 @@ void saveError(Instruction& allocation) {
         StringRef dir = file->getDirectory();
         unsigned alloc_line = alloc_loc->getLine();
         unsigned alloc_col = alloc_loc->getColumn();
-        result = "  function: ";
+        
+        result = "file: ";
+        result.append(file->getFilename());
+        result.append(", function: ");
         result.append(allocation.getFunction()->getName());
         result.append(", line: ");
         result.append(std::to_string(alloc_line));
@@ -155,12 +165,12 @@ bool isAllocFunc(Function* F) {
         for (BasicBlock& BB : *F) {
             for (Instruction& I : BB) {
                 if (auto* CI = dyn_cast<CallInst>(&I)) {
-                    if (CI->getCalledFunction()->getName() == name) { // Recursion found
+                    if (CI->getCalledFunction() && CI->getCalledFunction()->getName() == name) { // Recursion found
                         return false;
                     }
-                    if (isAllocFunc(CI->getCalledFunction()) && allocatedPtrReturned(CI)) {
-                        errs() << "\n---------------------------------------------------------------------------------\n";
-                        errs() << name << " is a custom allocation function\n";
+                    if (CI->getCalledFunction() && isAllocFunc(CI->getCalledFunction()) && allocatedPtrReturned(CI)) {
+                        /* errs() << "\n---------------------------------------------------------------------------------\n";
+                        errs() << name << " is a custom allocation function\n"; */
                         alloc_funcs.insert(CI->getFunction()->getName());
                         return true;
                     }
@@ -186,12 +196,12 @@ void traceBool(Value* val, CmpInst::Predicate pred) { // Detect null checks
                 if (pred == CmpInst::Predicate::ICMP_EQ) { // if (ptr == null) {error;}
                     BB = BRI->getSuccessor(0);
                     null_checks[BRI->getParent()] = BB;
-                    instDebugPrint(*BRI, "Null check");
+                    // instDebugPrint(*BRI, "Null check");
                 }
                 else if (pred == CmpInst::Predicate::ICMP_NE) { // if (ptr != null) {no error;} else {error}
                     BB = BRI->getSuccessor(1);
                     null_checks[BRI->getParent()] = BB;
-                    instDebugPrint(*BRI, "Null check");
+                    // instDebugPrint(*BRI, "Null check");
                 }
                 return;
             }
@@ -212,19 +222,19 @@ void tracePtr(Value* val, unsigned vec_ind) {
 
     if (auto *GI = dyn_cast<GetElementPtrInst>(val)) { // Traced value is a struct's field
         unsigned op_ind = GI->getSourceElementType()->isPointerTy() ? 1 : 2;
-        if (ConstantInt *first_index = dyn_cast<ConstantInt>(GI->getOperand(op_ind))) {
-            if (auto *LI = dyn_cast<LoadInst>(GI->getPointerOperand())) {
-                if (visited_uses.count(LI->getPointerOperand()) == 0) {
-                    traced_children.push_back(first_index->getZExtValue());
-                    // errs() << "Tracing parent - " << *(LI->getPointerOperand()) << "\n";
-                    tracePtr(LI->getPointerOperand(), 1); // Trace parent structure
+        if (GI->getNumOperands() > op_ind) {
+            if (ConstantInt *first_index = dyn_cast<ConstantInt>(GI->getOperand(op_ind))) {
+                if (auto *LI = dyn_cast<LoadInst>(GI->getPointerOperand())) {
+                    if (visited_uses.count(LI->getPointerOperand()) == 0) {
+                        traced_children.push_back(first_index->getZExtValue());
+                        tracePtr(LI->getPointerOperand(), 1); // Trace parent structure
+                    }
                 }
-            }
-            else {
-                if (visited_uses.count(GI->getPointerOperand()) == 0) {
-                    traced_children.push_back(first_index->getZExtValue());
-                    // errs() << "Tracing parent - " << *(GI->getPointerOperand()) << "\n";
-                    tracePtr(GI->getPointerOperand(), 1); // Trace parent structure
+                else {
+                    if (visited_uses.count(GI->getPointerOperand()) == 0) {
+                        traced_children.push_back(first_index->getZExtValue());
+                        tracePtr(GI->getPointerOperand(), 1); // Trace parent structure
+                    }
                 }
             }
         }
@@ -234,30 +244,31 @@ void tracePtr(Value* val, unsigned vec_ind) {
         /* user->print(errs());
         errs() << "\n"; */
         if (auto* CI = dyn_cast<CallInst>(user)) {
-            Function* called_func = CI->getCalledFunction();
-            if (isFreeFunс(called_func) && !alloc_inst.count(CI)) { // CI != traced_alloc : check that free isn't the same realloc as allocation
-                if (CI->getArgOperand(0) == val) {
-                    BasicBlock* BB = CI->getParent();
-                    Function* F = CI->getFunction();
-                    
-                    if (vec_ind == 0 || vec_ind > traced_children.size()) { // Tracing val, not it's child
-                        instDebugPrint(*CI, "Free");
-                        free_blocks[F].insert(BB);
-                        free_insts[F].insert(CI);
-                    }
-                    else {
-                        access_loss_blocks[F].insert(BB);
-                        access_loss_insts[F].insert(CI);
-                        instDebugPrint(*CI, "Potential access loss (parent free)");
+            if(Function* called_func = CI->getCalledFunction()) {
+                if (isFreeFunс(called_func) && !alloc_inst.count(CI)) { // CI != traced_alloc : check that free isn't the same realloc as allocation
+                    if (CI->getArgOperand(0) == val) {
+                        BasicBlock* BB = CI->getParent();
+                        Function* F = CI->getFunction();
+                        
+                        if (vec_ind == 0 || vec_ind > traced_children.size()) { // Tracing val, not it's child
+                            instDebugPrint(*CI, "Free");
+                            free_blocks[F].insert(BB);
+                            free_insts[F].insert(CI);
+                        }
+                        else {
+                            access_loss_blocks[F].insert(BB);
+                            access_loss_insts[F].insert(CI);
+                            instDebugPrint(*CI, "Potential access loss (parent free)");
+                        }
                     }
                 }
-            }
-            else if (!called_func->isDeclaration()) { // Pointer passed as an argument to another function
-                for (auto& arg : CI->args()) {
-                    if (arg->getType()->isPointerTy() && arg == val) {
-                        calls[CI->getFunction()].insert(CI);
-                        unsigned index = arg.getOperandNo();
-                        tracePtr(called_func->getArg(index), vec_ind);
+                else if (!called_func->isDeclaration()) { // Pointer passed as an argument to another function
+                    for (auto& arg : CI->args()) {
+                        if (arg->getType()->isPointerTy() && arg == val) {
+                            calls[CI->getFunction()].insert(CI);
+                            unsigned index = arg.getOperandNo();
+                            tracePtr(called_func->getArg(index), vec_ind);
+                        }
                     }
                 }
             }
@@ -265,10 +276,12 @@ void tracePtr(Value* val, unsigned vec_ind) {
         else if (auto* GI = dyn_cast<GetElementPtrInst>(user)) { // Access to some child
             if (GI->getPointerOperand() == val && vec_ind != 0 && vec_ind <= traced_children.size()) { // Tracing val's child
                 unsigned op_ind = GI->getSourceElementType()->isPointerTy() ? 1 : 2;
-                if (ConstantInt *first_index = cast<ConstantInt>(GI->getOperand(op_ind))) {
-                    unsigned child_ind = traced_children[traced_children.size() - vec_ind];
-                    if (first_index->getZExtValue() == child_ind) { // Got pointer to traced child
-                        tracePtr(GI, vec_ind + 1);
+                if (GI->getNumOperands() > op_ind) {
+                    if (ConstantInt *first_index = cast<ConstantInt>(GI->getOperand(op_ind))) {
+                        unsigned child_ind = traced_children[traced_children.size() - vec_ind];
+                        if (first_index->getZExtValue() == child_ind) { // Got pointer to traced child
+                            tracePtr(GI, vec_ind + 1);
+                        }
                     }
                 }
             }
@@ -278,7 +291,7 @@ void tracePtr(Value* val, unsigned vec_ind) {
             if (LI->getPointerOperand() == val) {
                 tracePtr(user, vec_ind);
             }
-            tracePtr(LI->getPointerOperand(), vec_ind);
+            // tracePtr(LI->getPointerOperand(), vec_ind);
         }
         else if (auto* SI = dyn_cast<StoreInst>(user)) { // Traced value stored into SI->getPointerOperand()
             if (SI->getValueOperand() == val) {
@@ -338,7 +351,7 @@ BlockStatus analyzeBlock(BasicBlock* BB) { // Analyze block containing many poin
 }
 
 FuncStatus analyzeFunction(Function* F, BasicBlock* start) {
-    errs() << "Analyzing " << F->getName() << " control flow graph...\n";
+    // errs() << "Analyzing " << F->getName() << " control flow graph...\n";
     DenseSet<BasicBlock*> visited_blocks;
     SmallVector<BasicBlock*> worklist;
     DenseSet<BasicBlock*> exit_blocks;
@@ -397,7 +410,7 @@ FuncStatus analyzeFunction(Function* F, BasicBlock* start) {
 }
 
 FuncStatus guaranteesFree(Function& F, BasicBlock* start) {
-    errs() << "Checking if " << F.getName() << " guarantees free...\n";
+    // errs() << "Checking if " << F.getName() << " guarantees free...\n";
     for (auto call = calls[&F].begin(); call != calls[&F].end(); ++call) {
         Function* called_func = (*call)->getCalledFunction();
         if (called_func->getName() == F.getName()) { // Recursion found
@@ -421,14 +434,15 @@ namespace {
         PreservedAnalyses run(Module& M, ModuleAnalysisManager& AM) {
             unsigned leak_count = 0;
             for (Function& F : M) {
+                if (isAllocFunc(&F)) {
+                    continue;
+                }
                 for (BasicBlock& BB : F) {
                     for (Instruction& I : BB) {
                         if (auto* CI = dyn_cast<CallInst>(&I)) {
                             if (CI->getCalledFunction() && isAllocFunc(CI->getCalledFunction())) {
                                 errs() << "\n---------------------------------------------------------------------------------\n";
-                                // errs() << "Allocation: " << I;
                                 instDebugPrint(I, "Allocation");
-                                // errs() << " in " << CI->getFunction()->getName() << "\n";
 
                                 free_blocks.clear();
                                 free_insts.clear();

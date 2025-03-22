@@ -60,3 +60,4 @@ CMakeUserPresets.json
 
 # Built Visual Studio Code Extensions
 *.vsix
+code/linked.bc
