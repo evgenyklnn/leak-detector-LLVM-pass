@@ -55,7 +55,7 @@ void instDebugPrint(Instruction& I, const char* error) {
             unsigned line = loc->getLine();
             unsigned col = loc->getColumn();
 
-            errs() << error << " - file: " << file->getFilename() << ", function: " << I.getFunction()->getName() << ", line: " << line << ", column: " << col << "\n";
+            // errs() << error << " - file: " << file->getFilename() << ", function: " << I.getFunction()->getName() << ", line: " << line << ", column: " << col << "\n";
         }
     }
 }
@@ -169,8 +169,8 @@ bool isAllocFunc(Function* F) {
                         return false;
                     }
                     if (CI->getCalledFunction() && isAllocFunc(CI->getCalledFunction()) && allocatedPtrReturned(CI)) {
-                        /* errs() << "\n---------------------------------------------------------------------------------\n";
-                        errs() << name << " is a custom allocation function\n"; */
+                        errs() << "\n---------------------------------------------------------------------------------\n";
+                        errs() << name << " is a custom allocation function\n";
                         alloc_funcs.insert(CI->getFunction()->getName());
                         return true;
                     }
@@ -461,8 +461,8 @@ namespace {
                     for (Instruction& I : BB) {
                         if (auto* CI = dyn_cast<CallInst>(&I)) {
                             if (CI->getCalledFunction() && isAllocFunc(CI->getCalledFunction())) {
-                                errs() << "\n---------------------------------------------------------------------------------\n";
-                                instDebugPrint(I, "Allocation");
+                                // errs() << "\n---------------------------------------------------------------------------------\n";
+                                // instDebugPrint(I, "Allocation");
 
                                 free_blocks.clear();
                                 free_insts.clear();
@@ -477,7 +477,8 @@ namespace {
                                 visited_uses.clear();
                                 traced_children.clear();
                                 if(tracePtr(CI, 0)) {
-                                    errs() << "Found return\n";
+                                    errs() << "\n---------------------------------------------------------------------------------\n";
+                                    errs() << F.getName() << " is a custom allocation function\n";
                                     continue;
                                 }
 
@@ -538,7 +539,7 @@ extern "C" LLVM_ATTRIBUTE_WEAK PassPluginLibraryInfo llvmGetPassPluginInfo() {
         LLVM_PLUGIN_API_VERSION,
         "LeakDetector",
         "v3.0",
-        [](PassBuilder& PB) {
+        [](PassBuilder& PB) { // Running with opt
             PB.registerPipelineParsingCallback(
                 [](StringRef Name, ModulePassManager& MPM, auto...) {
                     if (Name == "leak-detect") {
@@ -546,6 +547,15 @@ extern "C" LLVM_ATTRIBUTE_WEAK PassPluginLibraryInfo llvmGetPassPluginInfo() {
                         return true;
                     }
                     return false;
-                });
-        }};
+                }
+            );
+        }
+        /* [](PassBuilder& PB) { // Link Time
+            PB.registerFullLinkTimeOptimizationLastEPCallback(
+                [](ModulePassManager& MPM, auto...) {
+                    MPM.addPass(LeakDetector());
+                }
+            );
+        } */
+    };
 }
