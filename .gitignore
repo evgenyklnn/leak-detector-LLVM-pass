@@ -2,6 +2,7 @@ pass_result.txt
 build
 .cache
 *.ll
+*.bc
 
 # Prerequisites
 *.d

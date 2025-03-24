@@ -1,4 +1,4 @@
-FILE=test.c
+FILE=
 IR=$(patsubst %.c,%.ll,$(FILE))
 PASS_SOURCE=LeakDetector.cpp
 PASS=$(patsubst %.cpp,%.so,$(PASS_SOURCE))
